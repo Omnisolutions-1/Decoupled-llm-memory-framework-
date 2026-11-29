@@ -2,7 +2,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import numpy as np
 
@@ -53,8 +53,8 @@ class SemanticPointer:
     """Lightweight metadata fingerprint for a conversation turn."""
     turn_id: str
     timestamp: float
-    topic_label: str       # e.g., "technical_issue", "billing"
-    entities: List[str]    # Extracted named entities
+    topic_label: str    # e.g., "technical_issue", "billing"
+    entities: List[str] # Extracted named entities
     embedding: np.ndarray  # Dense vector representation (384-dim for MiniLM, 64-dim fallback)
     token_count: int
 
@@ -81,8 +81,8 @@ class FrontRoomController:
     def __init__(
         self,
         embedding_model_name: str = "all-MiniLM-L6-v2",
-        active_window_size: int = 2,
-        drift_threshold: float = 0.65,
+        active_window_size: int = 8,
+        drift_threshold: Optional[float] = None,
         max_retrieval_bundles: int = 3,
         max_context_tokens: int = 1764,
         warehouse_query_fn: Optional[Callable] = None,
@@ -100,7 +100,12 @@ class FrontRoomController:
                 self.embedding_model = None
 
         self.active_window_size = active_window_size
-        self.drift_threshold = drift_threshold
+        if drift_threshold is None:
+            # 64-dim feature-hashed fallback vectors have much lower baseline cosine similarity
+            # across normal conversational turns than dense SentenceTransformer embeddings.
+            self.drift_threshold = 0.65 if self.embedding_model is not None else 0.25
+        else:
+            self.drift_threshold = drift_threshold
         self.max_retrieval_bundles = max_retrieval_bundles
         self.max_context_tokens = max_context_tokens
 
@@ -110,7 +115,7 @@ class FrontRoomController:
         self.gateway = gateway or SemanticIngestionGateway(embed_fn=self._embed_list)
         self.retriever = retriever or AdaptiveHybridRetriever(
             embed_fn=self._embed_list,
-            drift_threshold=drift_threshold,
+            drift_threshold=self.drift_threshold,
         )
         self.compactor = compactor or HierarchicalCompactor(embed_fn=self._embed_list)
         self.token_budgeted_front_room = TokenBudgetedFrontRoom(
@@ -188,7 +193,11 @@ class FrontRoomController:
     def get_telemetry(self) -> Dict[str, Any]:
         return self.latency_tracker.summary()
 
-    def process_turn(self, user_input: str, llm_engine: Callable[[str], str]) -> str:
+    def process_turn(
+        self,
+        user_input: str,
+        llm_engine: Callable[[Union[str, List[Dict[str, str]]]], str],
+    ) -> str:
         self.turn_counter += 1
         turn_id = f"turn_{self.turn_counter:05d}"
 
@@ -206,13 +215,20 @@ class FrontRoomController:
                     f"{len(assembly.retrieved_memories)} hybrid hits."
                 )
 
-        context = self._build_llm_context(
-            user_input,
-            injected_history,
-            retrieved_memories=assembly.retrieved_memories,
-        )
-
-        assistant_response = llm_engine(context)
+        if getattr(llm_engine, "accepts_messages", False):
+            messages = self.build_llm_messages(
+                user_input,
+                injected_history,
+                retrieved_memories=assembly.retrieved_memories,
+            )
+            assistant_response = llm_engine(messages)
+        else:
+            context = self._build_llm_context(
+                user_input,
+                injected_history,
+                retrieved_memories=assembly.retrieved_memories,
+            )
+            assistant_response = llm_engine(context)
 
         self.gateway.ingest(
             raw_text=user_input,
@@ -242,6 +258,39 @@ class FrontRoomController:
 
         return assistant_response
 
+    def _pack_budgeted_sections(
+        self,
+        current_input_tokens: int,
+        injected_history: List[ArchivedBundle],
+        retrieved_memories: Optional[List[SearchHit]] = None,
+    ) -> tuple[List[ConversationTurn], List[ArchivedBundle], List[SearchHit]]:
+        """Pack active window turns first so live conversation is never starved by memory."""
+        used_tokens = current_input_tokens
+
+        packed_active: List[ConversationTurn] = []
+        for turn in reversed(self.active_window):
+            turn_tokens = count_tokens(f"User: {turn.user_input}\nAssistant: {turn.assistant_response}")
+            if used_tokens + turn_tokens <= self.max_context_tokens:
+                packed_active.insert(0, turn)
+                used_tokens += turn_tokens
+
+        packed_history: List[ArchivedBundle] = []
+        for bundle in injected_history:
+            bundle_tokens = count_tokens(f"User: {bundle.user_input}\nAssistant: {bundle.assistant_response}")
+            if used_tokens + bundle_tokens <= self.max_context_tokens:
+                packed_history.append(bundle)
+                used_tokens += bundle_tokens
+
+        packed_memories: List[SearchHit] = []
+        if retrieved_memories:
+            for hit in retrieved_memories:
+                line_tokens = count_tokens(f"[{hit.item_type}] {hit.text}")
+                if used_tokens + line_tokens <= self.max_context_tokens:
+                    packed_memories.append(hit)
+                    used_tokens += line_tokens
+
+        return packed_active, packed_history, packed_memories
+
     def _build_llm_context(
         self,
         current_input: str,
@@ -250,48 +299,78 @@ class FrontRoomController:
     ) -> str:
         context_parts: List[str] = []
         prompt_tail = f"User: {current_input}\nAssistant:"
-        used_tokens = count_tokens(prompt_tail)
+        packed_active, packed_history, packed_memories = self._pack_budgeted_sections(
+            count_tokens(prompt_tail),
+            injected_history,
+            retrieved_memories=retrieved_memories,
+        )
 
-        if retrieved_memories:
+        if packed_memories:
             mem_lines = ["=== RELEVANT CONSOLIDATED MEMORY ==="]
-            for hit in retrieved_memories:
-                line = f"[{hit.item_type}] {hit.text}"
-                line_tokens = count_tokens(line)
-                if used_tokens + line_tokens <= self.max_context_tokens:
-                    mem_lines.append(line)
-                    used_tokens += line_tokens
-            if len(mem_lines) > 1:
-                mem_lines.append("=== END CONSOLIDATED MEMORY ===\n")
-                context_parts.extend(mem_lines)
+            for hit in packed_memories:
+                mem_lines.append(f"[{hit.item_type}] {hit.text}")
+            mem_lines.append("=== END CONSOLIDATED MEMORY ===\n")
+            context_parts.extend(mem_lines)
 
-        if injected_history:
+        if packed_history:
             hist_lines = ["=== RELEVANT PAST CONTEXT ==="]
-            for bundle in injected_history:
-                block = f"User: {bundle.user_input}\nAssistant: {bundle.assistant_response}"
-                block_tokens = count_tokens(block)
-                if used_tokens + block_tokens <= self.max_context_tokens:
-                    hist_lines.append(block)
-                    used_tokens += block_tokens
-            if len(hist_lines) > 1:
-                hist_lines.append("=== END PAST CONTEXT ===\n")
-                context_parts.extend(hist_lines)
+            for bundle in packed_history:
+                hist_lines.append(f"User: {bundle.user_input}\nAssistant: {bundle.assistant_response}")
+            hist_lines.append("=== END PAST CONTEXT ===\n")
+            context_parts.extend(hist_lines)
 
-        if self.active_window:
+        if packed_active:
             recent_lines = ["=== RECENT CONVERSATION ==="]
-            packed_turns: List[str] = []
-            for turn in reversed(self.active_window):
-                block = f"User: {turn.user_input}\nAssistant: {turn.assistant_response}"
-                block_tokens = count_tokens(block)
-                if used_tokens + block_tokens <= self.max_context_tokens:
-                    packed_turns.insert(0, block)
-                    used_tokens += block_tokens
-            if packed_turns:
-                recent_lines.extend(packed_turns)
-                recent_lines.append("=== END RECENT CONVERSATION ===\n")
-                context_parts.extend(recent_lines)
+            for turn in packed_active:
+                recent_lines.append(f"User: {turn.user_input}\nAssistant: {turn.assistant_response}")
+            recent_lines.append("=== END RECENT CONVERSATION ===\n")
+            context_parts.extend(recent_lines)
 
         context_parts.append(prompt_tail)
         return "\n".join(context_parts)
+
+    def build_llm_messages(
+        self,
+        current_input: str,
+        injected_history: List[ArchivedBundle],
+        retrieved_memories: Optional[List[SearchHit]] = None,
+    ) -> List[Dict[str, str]]:
+        """Build structured user/assistant chat messages while preserving token budget."""
+        packed_active, packed_history, packed_memories = self._pack_budgeted_sections(
+            count_tokens(current_input),
+            injected_history,
+            retrieved_memories=retrieved_memories,
+        )
+
+        messages: List[Dict[str, str]] = []
+        memory_sections: List[str] = []
+
+        if packed_memories:
+            mem_lines = ["=== RELEVANT CONSOLIDATED MEMORY ==="]
+            for hit in packed_memories:
+                mem_lines.append(f"[{hit.item_type}] {hit.text}")
+            mem_lines.append("=== END CONSOLIDATED MEMORY ===")
+            memory_sections.append("\n".join(mem_lines))
+
+        if packed_history:
+            hist_lines = ["=== RELEVANT PAST CONTEXT ==="]
+            for bundle in packed_history:
+                hist_lines.append(f"User: {bundle.user_input}\nAssistant: {bundle.assistant_response}")
+            hist_lines.append("=== END PAST CONTEXT ===")
+            memory_sections.append("\n".join(hist_lines))
+
+        if memory_sections:
+            messages.append({
+                "role": "system",
+                "content": "\n\n".join(memory_sections),
+            })
+
+        for turn in packed_active:
+            messages.append({"role": "user", "content": turn.user_input})
+            messages.append({"role": "assistant", "content": turn.assistant_response})
+
+        messages.append({"role": "user", "content": current_input})
+        return messages
 
     def _extract_entities_simple(self, text: str) -> List[str]:
         return SemanticIngestionGateway._extract_entities(text)[:5]
@@ -375,8 +454,8 @@ def mock_llm_engine(context: str) -> str:
 
 if __name__ == "__main__":
     controller = FrontRoomController(
-        active_window_size=2,
-        drift_threshold=0.65,
+        active_window_size=8,
+        drift_threshold=None,
         max_retrieval_bundles=3,
         max_context_tokens=1764,
         use_local_embeddings=True,
